@@ -5,7 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { createOperations, DEFAULT_SETTINGS, installOperations } from '../index.js';
-import { createSettingsAccess, createSettingsHandler } from '../settings-api.js';
+import {
+  createSettingsAccess,
+  createSettingsHandler,
+  registerSettingsRoute,
+} from '../settings-api.js';
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), 'offwork-settings-api-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -22,7 +26,9 @@ test('stable migration preserves original bytes and never overwrites an existing
   assert.equal(result.ok, true);
   assert.equal(result.settings.monthlySalary, 12345);
   assert.equal(await readFile(legacy, 'utf8'), bytes);
-  assert.equal((await stat(target)).mode & 0o777, 0o600);
+  const migratedFile = await stat(target);
+  assert.ok(migratedFile.isFile());
+  assert.equal(migratedFile.mode & (process.platform === 'win32' ? 0o700 : 0o777), 0o600);
   await operate('set', { monthlySalary: 444 });
   await writeFile(legacy, JSON.stringify(DEFAULT_SETTINGS));
   assert.equal(
@@ -100,6 +106,70 @@ test('private settings default to unauthenticated denial before reading data', a
   });
   assert.equal(response.status, 401);
   assert.equal(reads, 0);
+});
+
+test('settings route respects Harness 0.3 peer identity and falls back to 0.2 admission', async (t) => {
+  const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal };
+  const guest = { ...owner, principal: { kind: 'guest' } };
+  const expired = { ...owner, signal: AbortSignal.abort() };
+  const connection = { admit: t.mock.fn(() => ({ peer: owner })) };
+  let route, peer;
+  const access = { get: t.mock.fn(() => false), set: t.mock.fn() };
+  const operate = t.mock.fn(() => ({ ok: true }));
+  const ctx = {
+    connection,
+    inject(names, fn) {
+      assert.deepEqual(names, ['webServer', 'connection']);
+      fn(ctx);
+    },
+    effect: (fn) => fn(),
+    webServer: {
+      register(value) {
+        route = value;
+        return () => {};
+      },
+    },
+  };
+  registerSettingsRoute(ctx, operate, access);
+  assert.equal(route.kind, 'exact');
+  assert.equal(route.path, '/offwork-clock/settings');
+  assert.equal(route.auth, 'required');
+  const server = createServer((req, res) => route.handler(req, res, peer));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  const url = `http://127.0.0.1:${server.address().port}${route.path}`;
+  const headers = { 'x-offwork-client': '1', 'content-type': 'application/json' };
+  const write = {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ action: 'access', allowed: true }),
+  };
+  peer = owner;
+  assert.equal((await fetch(url, { headers })).status, 200);
+  assert.equal((await fetch(url)).status, 403);
+  peer = guest;
+  assert.equal((await fetch(url, write)).status, 403);
+  peer = expired;
+  assert.equal((await fetch(url, { headers })).status, 401);
+  peer = {};
+  assert.equal((await fetch(url, { headers })).status, 503);
+  assert.equal(connection.admit.mock.callCount(), 0);
+
+  peer = undefined;
+  assert.equal((await fetch(url, { headers })).status, 200);
+  connection.admit = () => ({ peer: guest });
+  assert.equal((await fetch(url, write)).status, 403);
+  connection.admit = () => ({ peer: expired });
+  assert.equal((await fetch(url, { headers })).status, 401);
+  connection.admit = () => ({ rejection: 401 });
+  assert.equal((await fetch(url, { headers })).status, 401);
+  connection.admit = () => ({});
+  assert.equal((await fetch(url, { headers })).status, 503);
+  connection.admit = undefined;
+  assert.equal((await fetch(url, { headers })).status, 503);
+  assert.equal(operate.mock.callCount(), 2);
+  assert.equal(access.get.mock.callCount(), 2);
+  assert.equal(access.set.mock.callCount(), 0);
 });
 
 test('agent salary access defaults off, can be explicitly enabled and revoked', async (t) => {

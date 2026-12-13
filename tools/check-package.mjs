@@ -57,13 +57,18 @@ for (const language of ['zh', 'en']) {
 
 // Ignore lifecycle scripts here: this checker also runs inside prepublishOnly.
 // Inspect npm's actual package file list, rather than relying on .gitignore.
-const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+// Node cannot execFile a Windows .cmd shim. Use the npm CLI running this script.
+const npmCli = process.env.npm_execpath;
 const [packed] = JSON.parse(
-  execFileSync(npm, ['pack', '--dry-run', '--json', '--ignore-scripts'], {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }),
+  execFileSync(
+    npmCli ? process.execPath : 'npm',
+    [...(npmCli ? [npmCli] : []), 'pack', '--dry-run', '--json', '--ignore-scripts'],
+    {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  ),
 );
 const files = new Set(packed.files.map((file) => file.path));
 assert.equal(packed.name, pkg.name);

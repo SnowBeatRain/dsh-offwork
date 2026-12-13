@@ -37,11 +37,11 @@ export async function loadCompanionImage(file, scope = window) {
     scope.URL.revokeObjectURL(url);
   }
 }
-export function cropCompanionImage(image, { zoom = 1, x = 50, y = 50 } = {}, doc = document) {
-  const canvas = doc.createElement('canvas');
-  canvas.width = 384;
-  canvas.height = 512;
+export function drawCompanionCrop(canvas, image, { zoom = 1, x = 50, y = 50 } = {}) {
+  if (canvas.width !== 384) canvas.width = 384;
+  if (canvas.height !== 512) canvas.height = 512;
   const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   const base = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
   const scale = base * Math.max(1, Math.min(3, zoom));
   const width = image.naturalWidth * scale,
@@ -53,6 +53,11 @@ export function cropCompanionImage(image, { zoom = 1, x = 50, y = 50 } = {}, doc
     width,
     height,
   );
+}
+
+export function cropCompanionImage(image, crop, doc = document) {
+  const canvas = doc.createElement('canvas');
+  drawCompanionCrop(canvas, image, crop);
   const data = canvas.toDataURL('image/png');
   if (data.length > 1500000) throw new Error('图片过大，请缩小后重试 / Image is too large');
   return data;

@@ -18,13 +18,24 @@ export function useCompanionFeatures(React, input) {
   const [appearanceDraft, setAppearanceDraft] = useState(null);
   const appearanceBase = useRef(null);
   const [addingTimer, setAddingTimer] = useState(false);
-  const [tick, setTick] = useState(Date.now());
   const [agentAccess, setAgentAccess] = useState(false);
   const [backup, setBackup] = useState(null),
     [restoreBefore, setRestoreBefore] = useState(null);
-  const [photo, setPhoto] = useState(null),
-    [crop, setCrop] = useState({ zoom: 1, x: 50, y: 50 }),
-    [photoPreview, setPhotoPreview] = useState('');
+  const [photo, setPhoto] = useState(null);
+  const crop = useRef(null);
+  const cropCanvas = useRef(null);
+  const previewCrop = React.useCallback(
+    (canvas) => {
+      cropCanvas.current = canvas;
+      if (!canvas || !photo) return;
+      try {
+        drawCompanionCrop(canvas, photo, crop.current);
+      } catch (e) {
+        setError(e.message);
+      }
+    },
+    [photo],
+  );
   const [notes, setNotes] = useState(null),
     [dirty, setDirty] = useState(false);
   const [testReminder, setTestReminder] = useState(false);
@@ -38,8 +49,9 @@ export function useCompanionFeatures(React, input) {
     audio = useRef(null);
   const lastInput = useRef(0),
     alive = useRef(true);
-  if (!owner.current) owner.current = crypto.randomUUID();
-  const now = tick;
+  if (!owner.current) owner.current = localActionId();
+  // Clock already renders on each visible second. Reminder checks keep their own wall time.
+  const now = Date.now();
   const events = ready ? companionEvents(state, input, now) : [];
   const pending = companionPending(state, events, now);
   const owned = pending.filter(
@@ -62,8 +74,22 @@ export function useCompanionFeatures(React, input) {
       },
       ...(action === 'get' ? {} : { body: JSON.stringify({ action, ...extra }) }),
     });
-    const body = await response.json();
-    if (!response.ok || !body.ok) throw new Error(body.error || 'Settings unavailable');
+    // The Web host can reject a request before the plugin returns JSON.
+    if (response.status === 401)
+      throw new Error(text('请重新登录 Harness 后重试。', 'Sign in to Harness and try again.'));
+    if (response.status === 403)
+      throw new Error(
+        text('请从 Harness 所有者页面访问设置。', 'Open settings as the Harness owner.'),
+      );
+    if (response.status === 503)
+      throw new Error(
+        text('Harness 服务尚未就绪，请稍后重试。', 'Harness is not ready. Try again shortly.'),
+      );
+    const body = await response.json().catch(() => null);
+    if (!response.ok || body?.ok !== true)
+      throw new Error(
+        body?.error || text('设置暂不可用，请重试。', 'Settings unavailable. Please retry.'),
+      );
     return body;
   }
   async function unlockSound() {
@@ -111,7 +137,7 @@ export function useCompanionFeatures(React, input) {
   }, []);
   useEffect(() => {
     let store = createStateStore(
-        window.indexedDB,
+        browserDatabase(),
         COMPANION_DB,
         defaultCompanionState,
         validateCompanionState,
@@ -123,12 +149,12 @@ export function useCompanionFeatures(React, input) {
     try {
       channel = new BroadcastChannel(COMPANION_DB);
     } catch {}
+    let publishedRevision;
     const publish = (result) => {
-      if (!closed) {
-        setState(result);
-        setReady(true);
-        setTick(Date.now());
-      }
+      if (closed || publishedRevision === result.revision) return;
+      publishedRevision = result.revision;
+      setState(result);
+      setReady(true);
     };
     async function update(action) {
       const result = await store.update((s) => companionTransition(s, action, Date.now()));
@@ -222,7 +248,7 @@ export function useCompanionFeatures(React, input) {
       retry: async () => {
         store.close();
         store = createStateStore(
-          window.indexedDB,
+          browserDatabase(),
           COMPANION_DB,
           defaultCompanionState,
           validateCompanionState,
@@ -300,7 +326,6 @@ export function useCompanionFeatures(React, input) {
     setNotes(null);
     setDirty(false);
     setPhoto(null);
-    setPhotoPreview('');
     setAppearanceDraft(null);
     appearanceBase.current = null;
     setBackup(null);
@@ -330,8 +355,13 @@ export function useCompanionFeatures(React, input) {
       appearanceDraft,
     );
     if (photo) {
-      if (!photoPreview) return false;
-      patch.image = photoPreview;
+      // The unsaved-changes dialog can unmount the preview before applying.
+      try {
+        patch.image = cropCompanionImage(photo, crop.current);
+      } catch (e) {
+        setError(e.message);
+        return false;
+      }
       patch.customEnabled = true;
     }
     const saved = await act({ type: 'preferences', patch });
@@ -349,20 +379,9 @@ export function useCompanionFeatures(React, input) {
         setAgentAccess(r.agentAccess);
       });
   }, [screen]);
-  useEffect(() => {
-    if (!photo) {
-      setPhotoPreview('');
-      return;
-    }
-    try {
-      setPhotoPreview(cropCompanionImage(photo, crop));
-    } catch (e) {
-      setError(e.message);
-    }
-  }, [photo, crop]);
 
   useEffect(() => {
-    const recovery = createCompanionRecoveryStore(window.indexedDB, createStateStore);
+    const recovery = createCompanionRecoveryStore(browserDatabase(), createStateStore);
     let live = true;
     recovery
       .update((s) => s)
@@ -711,7 +730,7 @@ export function useCompanionFeatures(React, input) {
                 data = new FormData(form);
               const result = await act({
                 type: 'add-timer',
-                id: crypto.randomUUID(),
+                id: localActionId(),
                 name: String(data.get('name')),
                 minutes: Number(data.get('minutes')),
               });
@@ -756,15 +775,15 @@ export function useCompanionFeatures(React, input) {
     );
   }
   function wrapDraft() {
+    // Keep the original shift and revision until the user leaves this draft.
+    if (notes) return notes;
     const date = input.shift?.shiftDate || new Date(now).toISOString().slice(0, 10);
-    return notes?.date === date
-      ? notes
-      : {
-          date,
-          done: state.journal[date]?.done || '',
-          next: state.journal[date]?.next || '',
-          base: state.journal[date]?.updatedAt || 0,
-        };
+    return {
+      date,
+      done: state.journal[date]?.done || '',
+      next: state.journal[date]?.next || '',
+      base: state.journal[date]?.updatedAt || 0,
+    };
   }
   async function saveNotes(end = false) {
     return execute(async () => {
@@ -813,6 +832,7 @@ export function useCompanionFeatures(React, input) {
         text('今天完成了什么（可跳过）', 'What did you finish? (optional)'),
         h('textarea', {
           value: entry.done,
+          readOnly: busy,
           'aria-label': text('今天完成了什么（可跳过）', 'What did you finish? (optional)'),
           maxLength: 500,
           onChange: (e) => {
@@ -827,6 +847,7 @@ export function useCompanionFeatures(React, input) {
         text('明天第一件事（可跳过）', 'One next step for tomorrow (optional)'),
         h('textarea', {
           value: entry.next,
+          readOnly: busy,
           'aria-label': text('明天第一件事（可跳过）', 'One next step for tomorrow (optional)'),
           maxLength: 500,
           onChange: (e) => {
@@ -1124,24 +1145,25 @@ export function useCompanionFeatures(React, input) {
               const f = e.target.files[0];
               e.target.value = '';
               void execute(async () => {
-                setPhoto(await loadCompanionImage(f));
-                setCrop({ zoom: 1, x: 50, y: 50 });
+                const image = await loadCompanionImage(f);
+                crop.current = { zoom: 1, x: 50, y: 50 };
+                setPhoto(image);
                 latest.current.enableCharacter?.();
               });
             },
           }),
         ),
         photo &&
-          photoPreview &&
-          h('img', {
+          h('canvas', {
+            ref: previewCrop,
             className: 'hub-preview',
-            src: photoPreview || p.image,
-            alt: text('形象裁切预览', 'Character crop preview'),
+            role: 'img',
+            'aria-label': text('形象裁切预览', 'Character crop preview'),
           }),
         photo &&
           h(
             React.Fragment,
-            null,
+            { key: photo.src },
             ['zoom', 'x', 'y'].map((k) =>
               h(
                 'label',
@@ -1156,8 +1178,11 @@ export function useCompanionFeatures(React, input) {
                   min: k === 'zoom' ? 1 : 0,
                   max: k === 'zoom' ? 3 : 100,
                   step: k === 'zoom' ? 0.05 : 1,
-                  value: crop[k],
-                  onChange: (e) => setCrop({ ...crop, [k]: Number(e.target.value) }),
+                  defaultValue: crop.current[k],
+                  onChange: (e) => {
+                    crop.current[k] = Number(e.target.value);
+                    previewCrop(cropCanvas.current);
+                  },
                 }),
               ),
             ),
@@ -1369,7 +1394,9 @@ export function useCompanionFeatures(React, input) {
     !!(
       appearanceDraft &&
       appearanceBase.current &&
-      JSON.stringify(appearanceDraft) !== JSON.stringify(appearanceBase.current)
+      Object.keys(appearanceDraft).some(
+        (key) => appearanceDraft[key] !== appearanceBase.current[key],
+      )
     );
   const activeTimers = state.timers
     .filter((t) => ['running', 'paused'].includes(countdownView(t.clock, now).phase))
@@ -1389,6 +1416,7 @@ export function useCompanionFeatures(React, input) {
     feedback,
     busy,
     activeTimer,
+    settingsCall,
     previewPreferences: appearanceDraft,
     dirty: dirty || appearanceDirty,
     discardDrafts,
@@ -1399,11 +1427,9 @@ export function useCompanionFeatures(React, input) {
       setPhoto(null);
       changeAppearance({ customEnabled: false });
     },
-    previewImage:
-      photoPreview ||
-      ((appearanceDraft || state.preferences).customEnabled
-        ? (appearanceDraft || state.preferences).image
-        : null),
+    previewImage: (appearanceDraft || state.preferences).customEnabled
+      ? (appearanceDraft || state.preferences).image
+      : null,
     hasCustom: !!(state.preferences.image || photo),
     selectCustom: () => changeAppearance({ customEnabled: true }),
     cropping: !!photo,

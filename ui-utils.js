@@ -1,4 +1,20 @@
 // Small pure helpers shared by the browser artifact and its tests.
+// randomUUID is restricted to secure contexts; LAN HTTP still has getRandomValues.
+export function localActionId(crypto = globalThis.crypto) {
+  if (crypto?.randomUUID) return crypto.randomUUID();
+  if (crypto?.getRandomValues) return crypto.getRandomValues(new Uint32Array(4)).join('-');
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+
+export function browserDatabase(scope = window) {
+  try {
+    return scope.indexedDB;
+  } catch {
+    // Some embedded browsers throw on property access before open() can fail.
+    return null;
+  }
+}
+
 export function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '--:--:--';
   const n = Math.ceil(seconds);

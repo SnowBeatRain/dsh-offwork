@@ -525,7 +525,7 @@ window.__ModuleLoader__.load({
       );
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.commands'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         for (const [lang, dict] of Object.entries(messages))
           ctx.effect(() => ctx.locale.register('offwork-clock', lang, dict));
@@ -590,7 +590,6 @@ window.__ModuleLoader__.load({
           const [classicSize, setClassicSize] = React.useState({ width: 340, height: 240 });
           const [viewport, setViewport] = React.useState(() => petViewport(window));
           const dragState = React.useRef(null);
-          const lastPosition = React.useRef(null);
           const generation = React.useRef(0);
           const focusReturn = React.useRef(null);
           const [smoking, setSmoking] = React.useState(defaultCountdown);
@@ -623,9 +622,13 @@ window.__ModuleLoader__.load({
               }
             };
             let store = makeStore();
+            let smokingRevision;
             const accept = (next, order) => {
               if (!alive || order < accepted) return;
               accepted = order;
+              // Hidden pages pause the visible clock; keep the background shift current.
+              if (smokingRevision === next.revision && !document.hidden) return;
+              smokingRevision = next.revision;
               setSmoking(next);
               setNow(Date.now());
               setSmokingReady(true);
@@ -727,16 +730,46 @@ window.__ModuleLoader__.load({
           const petReactionToken = React.useRef(null);
           const waterRuntime = React.useRef(null);
           const waterOwner = React.useRef(null);
-          if (!waterOwner.current)
-            waterOwner.current =
-              window.crypto?.randomUUID?.() || String(Math.random()) + Date.now();
+          if (!waterOwner.current) waterOwner.current = localActionId();
           const waterInputs = React.useRef(null);
           waterInputs.current = { editing: editing || waterEditing };
 
           const settings = data?.settings;
           const workingDraft = draft || settings;
-          const state = settings ? safeCalculate(settings) : null;
-          const preview = workingDraft ? safeCalculate(workingDraft) : null;
+          const state = React.useMemo(
+            () => (settings ? safeCalculate(settings) : null),
+            [settings, now, locale.active],
+          );
+          const preview = React.useMemo(() => {
+            if (ui.screen !== 'schedule' || !workingDraft) return null;
+            return workingDraft === settings ? state : safeCalculate(workingDraft);
+          }, [ui.screen, workingDraft, settings, state, now, locale.active]);
+          const editingZone = ui.screen === 'schedule' ? workingDraft?.timezone : null;
+          const zoneOptions = React.useMemo(() => {
+            if (editingZone === null) return null;
+            const commonZones = [
+              'Asia/Shanghai',
+              'Asia/Hong_Kong',
+              'Asia/Taipei',
+              'Asia/Singapore',
+              'Asia/Tokyo',
+              'Asia/Seoul',
+              'Asia/Kolkata',
+              'Europe/London',
+              'Europe/Paris',
+              'America/New_York',
+              'America/Los_Angeles',
+              'Australia/Sydney',
+              'UTC',
+            ];
+            let allZones = [];
+            try {
+              allZones = Intl.supportedValuesOf('timeZone');
+            } catch {}
+            return [...new Set([editingZone, ...commonZones, ...allZones].filter(Boolean))].map(
+              (zone) => h('option', { key: zone, value: zone }, zone),
+            );
+          }, [editingZone]);
           const safeState = state && !state.error ? state : null;
           const features = useCompanionFeatures(React, {
             language: locale.active,
@@ -770,7 +803,7 @@ window.__ModuleLoader__.load({
               smokingRuntime.current?.run({ type: 'retry' });
             },
             restartSmoking: () => smokingAction({ type: 'restart' }),
-            drink: () => waterAction({ type: 'manual-drink', actionId: crypto.randomUUID() }),
+            drink: () => waterAction({ type: 'manual-drink', actionId: localActionId() }),
             react: () => petMotion.current?.play('greet'),
           });
           const displayPreferences =
@@ -797,8 +830,9 @@ window.__ModuleLoader__.load({
             : appearanceOnly
               ? savedView.petModel
               : view.petModel;
+          const petPosition = dragPosition ?? dragState.current?.position ?? view.petPosition;
           const petGeometry = petLayout(
-            dragPosition ?? view.petPosition,
+            petPosition,
             viewport,
             appearanceOnly ? savedView.petSize : view.petSize,
             420,
@@ -830,8 +864,8 @@ window.__ModuleLoader__.load({
             viewport.height,
             viewport.left,
             viewport.top,
-            (dragPosition ?? savedView.petPosition)?.x,
-            (dragPosition ?? savedView.petPosition)?.y,
+            petPosition?.x,
+            petPosition?.y,
           ].join(':');
           const previousPlacement =
             panelPlacement.current?.key === placementKey ? panelPlacement.current.panel : null;
@@ -892,10 +926,11 @@ window.__ModuleLoader__.load({
           const money = (value) => (view.masked ? '••••' : formatMoney.format(value));
           const moneyText = safeState ? money(safeState.earned) : '—';
           const classicPosition = clampPosition(
-            view.position ?? {
-              x: viewport.left + viewport.width - classicSize.width - 24,
-              y: viewport.top + 96,
-            },
+            (!petMode && dragState.current?.position) ||
+              view.position || {
+                x: viewport.left + viewport.width - classicSize.width - 24,
+                y: viewport.top + 96,
+              },
             viewport,
             classicSize,
           );
@@ -982,6 +1017,7 @@ window.__ModuleLoader__.load({
 
           React.useEffect(() => {
             let active = true;
+            let waterRevision;
             let running = 0;
             let failed = false;
             let store;
@@ -1035,9 +1071,12 @@ window.__ModuleLoader__.load({
                 );
                 if (!active) return;
                 failed = false;
-                setWater(result);
-                setWaterReady(true);
-                setWaterError(false);
+                if (waterRevision !== result.revision || !automatic) {
+                  waterRevision = result.revision;
+                  setWater(result);
+                  setWaterReady(true);
+                  setWaterError(false);
+                }
                 if (changed || action.type === 'reset') {
                   try {
                     channel?.postMessage('changed');
@@ -1333,26 +1372,11 @@ window.__ModuleLoader__.load({
           React.useEffect(
             () => () => {
               generation.current++;
+              if (dragState.current?.frame != null) cancelAnimationFrame(dragState.current.frame);
               dragState.current = null;
             },
             [],
           );
-
-          async function request(action, patch) {
-            const response = await fetch(new URL('offwork-clock/settings', document.baseURI), {
-              method: action === 'get' ? 'GET' : 'POST',
-              credentials: 'same-origin',
-              cache: 'no-store',
-              headers: {
-                'X-Offwork-Client': '1',
-                ...(action === 'get' ? {} : { 'Content-Type': 'application/json' }),
-              },
-              ...(action === 'get' ? {} : { body: JSON.stringify({ action, settings: patch }) }),
-            });
-            const result = await response.json();
-            if (!response.ok || !result.ok) throw new Error(result.error || t('error'));
-            return result;
-          }
 
           async function reload(explicit = false) {
             if (requestBusy.current) return;
@@ -1360,7 +1384,7 @@ window.__ModuleLoader__.load({
             setBusy(true);
             setError('');
             try {
-              const next = await request('get');
+              const next = await features.settingsCall('get');
               if (token !== generation.current) return;
               setData(next);
               if (!next.configured) {
@@ -1383,10 +1407,9 @@ window.__ModuleLoader__.load({
             setError('');
             const token = ++generation.current;
             try {
-              const next = await request(
-                'set',
-                changedSettings(salaryBase.current ?? settings, draft),
-              );
+              const next = await features.settingsCall('set', {
+                settings: changedSettings(salaryBase.current ?? settings, draft),
+              });
               if (token === generation.current) {
                 setData(next);
                 dispatchUI({ type: 'navigate', screen: ui.back, discard: true });
@@ -1404,11 +1427,15 @@ window.__ModuleLoader__.load({
 
           function commitPosition(position) {
             const next = clamp(position);
+            // A quick round trip can end at the last React position before the final frame.
+            if (box.current) {
+              box.current.style.left = next.x + 'px';
+              box.current.style.top = next.y + 'px';
+            }
             setPreference(petMode ? { petPosition: next } : { position: next });
-            lastPosition.current = next;
           }
           function dragDown(e) {
-            if (e.button !== 0) return;
+            if (e.button !== 0 || dragState.current) return;
             petDragged.current = false;
             if (
               petMode
@@ -1422,6 +1449,9 @@ window.__ModuleLoader__.load({
             if (petMode && ui.menu) dispatchUI({ type: 'dismiss-menu' });
             const rect = box.current.getBoundingClientRect();
             dragState.current = {
+              pointerId: e.pointerId,
+              frame: null,
+              size: { width: rect.width, height: rect.height },
               dx: e.clientX - rect.left,
               dy: e.clientY - rect.top,
               x0: e.clientX,
@@ -1435,30 +1465,45 @@ window.__ModuleLoader__.load({
           }
           function dragMove(e) {
             const d = dragState.current;
-            if (!d) return;
+            if (!d || e.pointerId !== d.pointerId) return;
             if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 6) return;
             d.moved = true;
             petDragged.current = true;
-            const next = clamp({ x: e.clientX - d.dx, y: e.clientY - d.dy });
-            if (petMode) {
-              setDragPosition(next);
-              petMotion.current?.drag(e.clientX - d.x0);
-            }
-            lastPosition.current = next;
-            if (box.current) {
-              box.current.style.left = next.x + 'px';
-              box.current.style.top = next.y + 'px';
-              box.current.style.right = 'auto';
-            }
+            d.position = clampPosition(
+              { x: e.clientX - d.dx, y: e.clientY - d.dy },
+              viewport,
+              d.size,
+            );
+            d.direction = e.clientX < d.x0 ? -1 : 1;
+            if (d.frame !== null) return;
+            d.frame = requestAnimationFrame(() => {
+              d.frame = null;
+              if (!box.current || dragState.current !== d) return;
+              const { x, y } = d.position;
+              box.current.style.left = x + 'px';
+              box.current.style.top = y + 'px';
+              if (!petMode) return;
+              // Only detached surfaces need React to recompute placement during a drag.
+              if (petFloating || waterPrompt || waterNotice) setDragPosition(d.position);
+              if (d.direction !== d.previousDirection) {
+                petMotion.current?.drag(d.direction);
+                d.previousDirection = d.direction;
+              }
+            });
           }
           function dragEnd(e) {
             const d = dragState.current;
-            if (!d) return;
+            if (!d || e.pointerId !== d.pointerId) return;
+            if (d.frame !== null) cancelAnimationFrame(d.frame);
             dragState.current = null;
             if (petMode && d.moved) petMotion.current?.release(e.type !== 'pointerup');
             if (e.type === 'pointercancel' || e.type === 'lostpointercapture')
               petDragged.current = false;
-            if (d.moved && lastPosition.current) commitPosition(lastPosition.current);
+            if (d.moved) {
+              const position =
+                e.type === 'pointerup' ? { x: e.clientX - d.dx, y: e.clientY - d.dy } : d.position;
+              commitPosition(position);
+            }
             setDragPosition(null);
             try {
               if (d.capture?.hasPointerCapture?.(e.pointerId))
@@ -1553,6 +1598,7 @@ window.__ModuleLoader__.load({
           }
           function navigateScreen(screen, event) {
             if (screen === 'water-countdown') screen = 'home';
+            if (screen === 'income' && data && !data.configured) screen = 'schedule';
             if (
               screen !== null &&
               !LOCAL_SCREENS.includes(screen) &&
@@ -1852,7 +1898,13 @@ window.__ModuleLoader__.load({
           React.useLayoutEffect(() => {
             if (!appearanceOnly || ui.pending) return;
             setPreviewState({ phase: 'idle', action: null });
-            if (!view.companion || petModel(view.petModel).renderer !== 'video') return;
+            if (
+              !view.companion ||
+              features.cropping ||
+              features.previewImage ||
+              petModel(view.petModel).renderer !== 'video'
+            )
+              return;
             const artwork = previewBox.current?.querySelector('.owc-pet-art');
             if (!artwork) return;
             const base = createPetMotion(artwork, window, { enabled: false, ambient: false });
@@ -1874,7 +1926,14 @@ window.__ModuleLoader__.load({
               controller.destroy();
               previewMotion.current = null;
             };
-          }, [appearanceOnly, view.companion, view.petModel, !!ui.pending]);
+          }, [
+            appearanceOnly,
+            view.companion,
+            view.petModel,
+            features.cropping,
+            !!features.previewImage,
+            !!ui.pending,
+          ]);
           React.useLayoutEffect(() => {
             previewMotion.current?.configure({
               enabled:
@@ -1891,6 +1950,8 @@ window.__ModuleLoader__.load({
             appearanceOnly,
             view.companion,
             view.petModel,
+            features.cropping,
+            !!features.previewImage,
             view.companionMotion,
             waterVisible,
             previewReduced,
@@ -2209,7 +2270,7 @@ window.__ModuleLoader__.load({
             if (!manualAttempt.current)
               manualAttempt.current = {
                 type: 'manual-drink',
-                actionId: window.crypto?.randomUUID?.() || String(Math.random()) + Date.now(),
+                actionId: localActionId(),
                 ...(waterState.phase === 'due' ? { eventId: waterState.eventId } : {}),
               };
             void waterAction(manualAttempt.current);
@@ -3245,7 +3306,8 @@ window.__ModuleLoader__.load({
             );
 
           const panelBody = (section = 'all') => {
-            if (!safeState)
+            if (!safeState || !data?.configured || error) {
+              const setup = data && !data.configured && !error;
               return h(
                 'div',
                 { className: 'owc-main' },
@@ -3253,7 +3315,7 @@ window.__ModuleLoader__.load({
                   'div',
                   { className: 'owc-status' },
                   h('span', { className: 'owc-dot' }),
-                  t('loading'),
+                  t(setup ? 'petNeedsSetup' : error || state?.error ? 'petLoadFailed' : 'loading'),
                 ),
                 h(
                   'div',
@@ -3263,14 +3325,15 @@ window.__ModuleLoader__.load({
                     {
                       type: 'button',
                       className: 'owc-text',
-                      onClick: () => reload(true),
+                      onClick: setup ? openEditor : () => reload(true),
                       disabled: hostBusy,
                     },
-                    iconSvg('refresh', 12),
-                    t('retry'),
+                    iconSvg(setup ? 'sliders' : 'refresh', 12),
+                    t(setup ? 'classicConfigure' : 'retry'),
                   ),
                 ),
               );
+            }
             const clockSeconds = ['done', 'rest'].includes(safeState.status) ? null : seconds;
             const clockTitle =
               safeState.status === 'before'
@@ -3395,7 +3458,8 @@ window.__ModuleLoader__.load({
                   'select',
                   {
                     'aria-label': t('petCharacter'),
-                    value: features.previewImage ? 'custom-image' : view.petModel,
+                    value:
+                      features.cropping || features.previewImage ? 'custom-image' : view.petModel,
                     disabled: !view.companion,
                     onChange: (event) =>
                       event.target.value === 'custom-image'
@@ -3568,7 +3632,7 @@ window.__ModuleLoader__.load({
                       )
                     : h('p', null, t('petClassicPreview')),
                 ),
-                !features.previewImage && previewActions(),
+                !features.cropping && !features.previewImage && previewActions(),
                 appearanceFields(),
                 features.render('appearance'),
                 h(
@@ -3594,28 +3658,6 @@ window.__ModuleLoader__.load({
               ? h('div', { className: 'owc-private', 'aria-label': t('masked') }, '••••')
               : numberInput(salaryKey);
             const breakOn = workingDraft.breakStart !== workingDraft.breakEnd;
-            const commonZones = [
-              'Asia/Shanghai',
-              'Asia/Hong_Kong',
-              'Asia/Taipei',
-              'Asia/Singapore',
-              'Asia/Tokyo',
-              'Asia/Seoul',
-              'Asia/Kolkata',
-              'Europe/London',
-              'Europe/Paris',
-              'America/New_York',
-              'America/Los_Angeles',
-              'Australia/Sydney',
-              'UTC',
-            ];
-            let allZones = [];
-            try {
-              allZones = Intl.supportedValuesOf('timeZone');
-            } catch {}
-            const zones = [
-              ...new Set([workingDraft.timezone, ...commonZones, ...allZones].filter(Boolean)),
-            ];
             const timezoneField = () =>
               label(
                 t('timezone'),
@@ -3627,7 +3669,7 @@ window.__ModuleLoader__.load({
                     disabled: busy,
                     onChange: (e) => update('timezone', e.target.value),
                   },
-                  zones.map((zone) => h('option', { key: zone, value: zone }, zone)),
+                  zoneOptions,
                 ),
               );
             return h(
@@ -4104,7 +4146,7 @@ window.__ModuleLoader__.load({
             reminders: 'companionRemindersTitle',
           };
           const pageTitle = (screen) =>
-            screen === 'income' && safeState
+            screen === 'income' && data?.configured && safeState && !error
               ? safeState.status === 'before'
                 ? t('petCountdownBefore')
                 : safeState.status === 'done'
@@ -4533,7 +4575,7 @@ window.__ModuleLoader__.load({
               {
                 ref: box,
                 className: 'owc-v2 owc-pet-shell',
-                'data-version': '1.2.5',
+                'data-version': '1.2.6',
                 'data-pet-model': stageModel,
                 'data-status':
                   error || state?.error
@@ -4614,10 +4656,10 @@ window.__ModuleLoader__.load({
                     {
                       type: 'button',
                       onClick: (event) =>
-                        navigateScreen(data?.configured ? 'income' : 'schedule', event),
+                        !data && error ? reload(true) : navigateScreen('income', event),
                       className: 'owc-pet-clock',
-                      'aria-label': t('petCountdownCard'),
-                      title: error || state?.error ? t('petRetryHint') : undefined,
+                      'aria-label': t(!data && error ? 'retry' : 'petCountdownCard'),
+                      title: !data && error ? t('retry') : undefined,
                     },
                     iconSvg('alarm', 12),
                     h(
@@ -4788,7 +4830,7 @@ window.__ModuleLoader__.load({
                 (collapsed && waterQuickOpen ? ' owc-quick' : '') +
                 (editing || waterEditing ? ' owc-editing' : ''),
               'aria-label': t('title'),
-              'data-version': '1.2.5',
+              'data-version': '1.2.6',
               'data-status': classicClock.phase,
               style: cardStyle,
               onPointerDown: dragDown,

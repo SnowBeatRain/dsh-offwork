@@ -1,10 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { companionPresentation, COMPANION_MESSAGES } from '../companion.js';
+import { cropCompanionImage, drawCompanionCrop } from '../companion-image.js';
 import { normalizeView } from '../ui-utils.js';
 const show = (patch = {}) =>
   companionPresentation({ workStatus: 'working', phase: 'countdown', ...patch });
 const drink = { kind: 'drink', key: 'waterRecorded', token: 12 };
+
+test('moving the crop redraws transparent pixels without encoding until apply', () => {
+  const image = { naturalWidth: 768, naturalHeight: 512 };
+  let clears = 0,
+    encodes = 0,
+    lastDraw;
+  const canvas = {
+    getContext: () => ({
+      clearRect: (...rect) => {
+        assert.deepEqual(rect, [0, 0, 384, 512]);
+        clears++;
+      },
+      drawImage: (...args) => {
+        lastDraw = args;
+      },
+    }),
+    toDataURL: (type) => {
+      assert.equal(type, 'image/png');
+      encodes++;
+      return 'data:image/png;base64,preview';
+    },
+  };
+  const crop = { zoom: 2, x: 0, y: 75 };
+  for (let x = 1; x <= 50; x++) {
+    crop.x = x;
+    drawCompanionCrop(canvas, image, crop);
+  }
+  assert.equal(clears, 50);
+  assert.equal(encodes, 0);
+  const preview = lastDraw;
+  assert.deepEqual(preview, [image, -576, -384, 1536, 1024]);
+  cropCompanionImage(image, crop, { createElement: () => ({ ...canvas }) });
+  assert.deepEqual(lastDraw, preview);
+  assert.equal(encodes, 1);
+});
 
 test('only a leased due reminder changes the character to a drinking pose; it adds no second message', () => {
   const elsewhere = show({ phase: 'due', ownsPrompt: false });

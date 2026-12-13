@@ -166,6 +166,35 @@ test('fractional-zone offset is handled independently of system timezone', () =>
   assert.equal(result.status, 'working');
   assert.equal(result.progress, 0);
 });
+test('each warm tick converts only the current time, including when pay changes', (t) => {
+  const parts = t.mock.method(Intl.DateTimeFormat.prototype, 'formatToParts');
+  const settings = { ...base, timezone: 'Asia/Singapore' };
+  const now = Date.parse('2026-11-02T10:00:00+08:00');
+  const first = calculate(settings, now);
+  parts.mock.resetCalls();
+  settings.monthlySalary *= 2;
+  const second = calculate(settings, now + 1000);
+  assert.equal(parts.mock.callCount(), 1);
+  assert.equal(second.remaining, first.remaining - 1);
+  assert.equal(second.dailyCents, first.dailyCents * 2);
+  settings.end = '17:00';
+  settings.breakStart = settings.breakEnd;
+  const changed = calculate(settings, now);
+  assert.equal(changed.shiftEnd, first.shiftEnd - 3600000);
+  assert.equal(changed.breakStart, null);
+  settings.timezone = 'UTC';
+  assert.equal(calculate(settings, now).shiftStart, first.shiftStart + 8 * 3600000);
+});
+test('cached boundaries preserve DST gap and overlap rules across ticks and dates', () => {
+  const patch = { ...night, timezone: 'America/New_York', weekdays: [6] };
+  const gap = { ...patch, breakStart: '02:15', breakEnd: '03:45' };
+  const overlap = { ...patch, breakStart: '01:15', breakEnd: '01:45' };
+  assert.equal(at('2026-03-08T07:20:00Z', gap).breakStart, Date.parse('2026-03-08T07:15:00Z'));
+  assert.equal(at('2026-03-08T07:30:00Z', gap).status, 'lunch');
+  assert.equal(at('2026-11-01T05:30:00Z', overlap).status, 'lunch');
+  assert.equal(at('2026-11-01T06:30:00Z', overlap).status, 'working');
+  assert.equal(at('2026-11-08T06:30:00Z', overlap).status, 'lunch');
+});
 test('DST spring night countdown measures real elapsed seconds', () => {
   const patch = {
     ...night,

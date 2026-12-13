@@ -38,7 +38,10 @@ test('defaults remain unsaved; real writes persist privately and can be reopened
   assert.equal(saved.ok, true);
   assert.equal(saved.configured, true);
   assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), saved.settings);
-  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  // Windows stat synthesizes the group/other bits; only POSIX can verify 0600.
+  const savedFile = await stat(file);
+  assert.ok(savedFile.isFile());
+  assert.equal(savedFile.mode & (process.platform === 'win32' ? 0o700 : 0o777), 0o600);
   assert.deepEqual(await createOperations(pathToFileURL(file))('get'), saved);
   assert.deepEqual(await readdir(dir), ['data.json']);
 });

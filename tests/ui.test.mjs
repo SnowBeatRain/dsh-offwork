@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import {
+  localActionId,
+  browserDatabase,
   formatDuration,
   clampPosition,
   normalizeView,
@@ -9,6 +11,24 @@ import {
   decodeCommand,
   changedSettings,
 } from '../ui-utils.js';
+test('timer and reminder IDs work on secure, LAN HTTP and legacy hosts', () => {
+  assert.equal(localActionId({ randomUUID: () => 'abc-123' }), 'abc-123');
+  const http = { getRandomValues: (values) => values.fill(12345) };
+  assert.equal(localActionId(http), '12345-12345-12345-12345');
+  for (const crypto of [http, null]) {
+    assert.match(localActionId(crypto), /^[a-zA-Z0-9_-]{1,80}$/);
+  }
+});
+test('a blocked IndexedDB getter follows the existing unavailable-storage path', () => {
+  const scope = {
+    get indexedDB() {
+      throw new DOMException('Access denied', 'SecurityError');
+    },
+  };
+  assert.equal(browserDatabase(scope), null);
+  const database = {};
+  assert.equal(browserDatabase({ indexedDB: database }), database);
+});
 test('duration rounds countdown upward and supports >24 hours', () => {
   assert.equal(formatDuration(0), '00:00:00');
   assert.equal(formatDuration(3661), '01:01:01');
@@ -126,9 +146,10 @@ test('Client uses the exact tested engine and a single surface', async () => {
   assert.match(source, /ro\?\.disconnect/);
   assert.match(source, /generation\.current/);
   assert.doesNotMatch(source, /document\.body|window\.open/);
-  assert.match(source, /offwork-clock\/settings/);
-  assert.match(source, /credentials: 'same-origin'/);
-  assert.doesNotMatch(source, /remote\.commands\.execute/);
+  assert.equal(built.match(/offwork-clock\/settings/g)?.length, 1);
+  assert.match(built, /credentials: 'same-origin'/);
+  assert.match(built, /'X-Offwork-Client': '1'/);
+  assert.doesNotMatch(built, /remote\.commands\.execute/);
   assert.match(source, /money\(safeState\.earned\)/);
   assert.match(source, /owc-glass/);
   assert.match(source, /--owc-alpha/);

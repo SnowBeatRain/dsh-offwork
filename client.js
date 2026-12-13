@@ -5,37 +5,55 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    // Pure calculation. Weekdays belong to the shift's START date, not the clock date.
-// Keep helpers inside calculate: the client build embeds this exact function.
+    // Only explicit zones and their civil-time conversions are reusable. The system
+// zone can change between ticks, and settings (including pay) must stay local.
+const clockZones = new Map();
+
+// Weekdays belong to the shift's START date, not the clock date.
 function calculate(settings, timestamp = Date.now()) {
   const now = Number(timestamp);
   if (!Number.isFinite(now)) throw new RangeError('Invalid timestamp');
   const DAY = 86400000;
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: settings.timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
+  const timeZone = settings.timezone;
+  let zone = clockZones.get(timeZone);
+  if (!zone) {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    zone = { formatter, instants: new Map() };
+    if (typeof timeZone === 'string') {
+      if (clockZones.size >= 4) clockZones.delete(clockZones.keys().next().value);
+      clockZones.set(timeZone, zone);
+    }
+  }
+  const { formatter, instants } = zone;
   const civil = (time) => {
-    const p = Object.fromEntries(formatter.formatToParts(time).map((p) => [p.type, p.value]));
+    const p = {};
+    for (const part of formatter.formatToParts(time)) p[part.type] = part.value;
     return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
   };
   // Convert a timezone-local civil time to an absolute instant. At DST overlaps use
   // the earlier occurrence; at gaps move forward by the gap (Temporal-compatible).
   const instant = (local) => {
+    const cached = instants.get(local);
+    if (cached !== undefined) return cached;
     const offsets = [
       ...new Set([-DAY, 0, DAY].map((delta) => civil(local + delta) - (local + delta))),
     ];
     const candidates = offsets.map((offset) => local - offset);
     const exact = candidates.filter((time) => civil(time) === local);
-    if (exact.length) return Math.min(...exact);
-    const after = candidates.filter((time) => civil(time) >= local);
-    return Math.min(...(after.length ? after : candidates));
+    const matches = exact.length ? exact : candidates.filter((time) => civil(time) >= local);
+    const result = Math.min(...(matches.length ? matches : candidates));
+    if (instants.size >= 32) instants.delete(instants.keys().next().value);
+    instants.set(local, result);
+    return result;
   };
   const minute = (text) => {
     if (typeof text !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text)) {
@@ -157,6 +175,22 @@ function calculate(settings, timestamp = Date.now()) {
 }
 
 // Small pure helpers shared by the browser artifact and its tests.
+// randomUUID is restricted to secure contexts; LAN HTTP still has getRandomValues.
+function localActionId(crypto = globalThis.crypto) {
+  if (crypto?.randomUUID) return crypto.randomUUID();
+  if (crypto?.getRandomValues) return crypto.getRandomValues(new Uint32Array(4)).join('-');
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+}
+
+function browserDatabase(scope = window) {
+  try {
+    return scope.indexedDB;
+  } catch {
+    // Some embedded browsers throw on property access before open() can fail.
+    return null;
+  }
+}
+
 function formatDuration(seconds) {
   if (!Number.isFinite(seconds) || seconds < 0) return '--:--:--';
   const n = Math.ceil(seconds);
@@ -2791,11 +2825,18 @@ function companionDaySummary(state, date, timezone) {
     const p = Object.fromEntries(formatter.formatToParts(at).map((p) => [p.type, p.value]));
     return `${p.year}-${p.month}-${p.day}`;
   };
-  const events = state.history.filter((e) => localDate(e.at) === date);
-  return {
-    water: events.filter((e) => e.type === 'water').length,
-    timers: events.filter((e) => e.type === 'timer').length,
-  };
+  // Include both adjacent UTC days; Intl still decides the exact local day across DST.
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  const earliest = midnight - 86400000;
+  const latest = midnight + 2 * 86400000;
+  const summary = { water: 0, timers: 0 };
+  for (const event of state.history) {
+    if (event.at < earliest || event.at >= latest || event.type === 'wrap') continue;
+    if (localDate(event.at) !== date) continue;
+    if (event.type === 'water') summary.water++;
+    if (event.type === 'timer') summary.timers++;
+  }
+  return summary;
 }
 
 function validateBrowserBackup(value) {
@@ -2895,11 +2936,11 @@ async function loadCompanionImage(file, scope = window) {
     scope.URL.revokeObjectURL(url);
   }
 }
-function cropCompanionImage(image, { zoom = 1, x = 50, y = 50 } = {}, doc = document) {
-  const canvas = doc.createElement('canvas');
-  canvas.width = 384;
-  canvas.height = 512;
+function drawCompanionCrop(canvas, image, { zoom = 1, x = 50, y = 50 } = {}) {
+  if (canvas.width !== 384) canvas.width = 384;
+  if (canvas.height !== 512) canvas.height = 512;
   const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
   const base = Math.max(canvas.width / image.naturalWidth, canvas.height / image.naturalHeight);
   const scale = base * Math.max(1, Math.min(3, zoom));
   const width = image.naturalWidth * scale,
@@ -2911,6 +2952,11 @@ function cropCompanionImage(image, { zoom = 1, x = 50, y = 50 } = {}, doc = docu
     width,
     height,
   );
+}
+
+function cropCompanionImage(image, crop, doc = document) {
+  const canvas = doc.createElement('canvas');
+  drawCompanionCrop(canvas, image, crop);
   const data = canvas.toDataURL('image/png');
   if (data.length > 1500000) throw new Error('图片过大，请缩小后重试 / Image is too large');
   return data;
@@ -2936,13 +2982,24 @@ function useCompanionFeatures(React, input) {
   const [appearanceDraft, setAppearanceDraft] = useState(null);
   const appearanceBase = useRef(null);
   const [addingTimer, setAddingTimer] = useState(false);
-  const [tick, setTick] = useState(Date.now());
   const [agentAccess, setAgentAccess] = useState(false);
   const [backup, setBackup] = useState(null),
     [restoreBefore, setRestoreBefore] = useState(null);
-  const [photo, setPhoto] = useState(null),
-    [crop, setCrop] = useState({ zoom: 1, x: 50, y: 50 }),
-    [photoPreview, setPhotoPreview] = useState('');
+  const [photo, setPhoto] = useState(null);
+  const crop = useRef(null);
+  const cropCanvas = useRef(null);
+  const previewCrop = React.useCallback(
+    (canvas) => {
+      cropCanvas.current = canvas;
+      if (!canvas || !photo) return;
+      try {
+        drawCompanionCrop(canvas, photo, crop.current);
+      } catch (e) {
+        setError(e.message);
+      }
+    },
+    [photo],
+  );
   const [notes, setNotes] = useState(null),
     [dirty, setDirty] = useState(false);
   const [testReminder, setTestReminder] = useState(false);
@@ -2956,8 +3013,9 @@ function useCompanionFeatures(React, input) {
     audio = useRef(null);
   const lastInput = useRef(0),
     alive = useRef(true);
-  if (!owner.current) owner.current = crypto.randomUUID();
-  const now = tick;
+  if (!owner.current) owner.current = localActionId();
+  // Clock already renders on each visible second. Reminder checks keep their own wall time.
+  const now = Date.now();
   const events = ready ? companionEvents(state, input, now) : [];
   const pending = companionPending(state, events, now);
   const owned = pending.filter(
@@ -2980,8 +3038,22 @@ function useCompanionFeatures(React, input) {
       },
       ...(action === 'get' ? {} : { body: JSON.stringify({ action, ...extra }) }),
     });
-    const body = await response.json();
-    if (!response.ok || !body.ok) throw new Error(body.error || 'Settings unavailable');
+    // The Web host can reject a request before the plugin returns JSON.
+    if (response.status === 401)
+      throw new Error(text('请重新登录 Harness 后重试。', 'Sign in to Harness and try again.'));
+    if (response.status === 403)
+      throw new Error(
+        text('请从 Harness 所有者页面访问设置。', 'Open settings as the Harness owner.'),
+      );
+    if (response.status === 503)
+      throw new Error(
+        text('Harness 服务尚未就绪，请稍后重试。', 'Harness is not ready. Try again shortly.'),
+      );
+    const body = await response.json().catch(() => null);
+    if (!response.ok || body?.ok !== true)
+      throw new Error(
+        body?.error || text('设置暂不可用，请重试。', 'Settings unavailable. Please retry.'),
+      );
     return body;
   }
   async function unlockSound() {
@@ -3029,7 +3101,7 @@ function useCompanionFeatures(React, input) {
   }, []);
   useEffect(() => {
     let store = createStateStore(
-        window.indexedDB,
+        browserDatabase(),
         COMPANION_DB,
         defaultCompanionState,
         validateCompanionState,
@@ -3041,12 +3113,12 @@ function useCompanionFeatures(React, input) {
     try {
       channel = new BroadcastChannel(COMPANION_DB);
     } catch {}
+    let publishedRevision;
     const publish = (result) => {
-      if (!closed) {
-        setState(result);
-        setReady(true);
-        setTick(Date.now());
-      }
+      if (closed || publishedRevision === result.revision) return;
+      publishedRevision = result.revision;
+      setState(result);
+      setReady(true);
     };
     async function update(action) {
       const result = await store.update((s) => companionTransition(s, action, Date.now()));
@@ -3140,7 +3212,7 @@ function useCompanionFeatures(React, input) {
       retry: async () => {
         store.close();
         store = createStateStore(
-          window.indexedDB,
+          browserDatabase(),
           COMPANION_DB,
           defaultCompanionState,
           validateCompanionState,
@@ -3218,7 +3290,6 @@ function useCompanionFeatures(React, input) {
     setNotes(null);
     setDirty(false);
     setPhoto(null);
-    setPhotoPreview('');
     setAppearanceDraft(null);
     appearanceBase.current = null;
     setBackup(null);
@@ -3248,8 +3319,13 @@ function useCompanionFeatures(React, input) {
       appearanceDraft,
     );
     if (photo) {
-      if (!photoPreview) return false;
-      patch.image = photoPreview;
+      // The unsaved-changes dialog can unmount the preview before applying.
+      try {
+        patch.image = cropCompanionImage(photo, crop.current);
+      } catch (e) {
+        setError(e.message);
+        return false;
+      }
       patch.customEnabled = true;
     }
     const saved = await act({ type: 'preferences', patch });
@@ -3267,20 +3343,9 @@ function useCompanionFeatures(React, input) {
         setAgentAccess(r.agentAccess);
       });
   }, [screen]);
-  useEffect(() => {
-    if (!photo) {
-      setPhotoPreview('');
-      return;
-    }
-    try {
-      setPhotoPreview(cropCompanionImage(photo, crop));
-    } catch (e) {
-      setError(e.message);
-    }
-  }, [photo, crop]);
 
   useEffect(() => {
-    const recovery = createCompanionRecoveryStore(window.indexedDB, createStateStore);
+    const recovery = createCompanionRecoveryStore(browserDatabase(), createStateStore);
     let live = true;
     recovery
       .update((s) => s)
@@ -3629,7 +3694,7 @@ function useCompanionFeatures(React, input) {
                 data = new FormData(form);
               const result = await act({
                 type: 'add-timer',
-                id: crypto.randomUUID(),
+                id: localActionId(),
                 name: String(data.get('name')),
                 minutes: Number(data.get('minutes')),
               });
@@ -3674,15 +3739,15 @@ function useCompanionFeatures(React, input) {
     );
   }
   function wrapDraft() {
+    // Keep the original shift and revision until the user leaves this draft.
+    if (notes) return notes;
     const date = input.shift?.shiftDate || new Date(now).toISOString().slice(0, 10);
-    return notes?.date === date
-      ? notes
-      : {
-          date,
-          done: state.journal[date]?.done || '',
-          next: state.journal[date]?.next || '',
-          base: state.journal[date]?.updatedAt || 0,
-        };
+    return {
+      date,
+      done: state.journal[date]?.done || '',
+      next: state.journal[date]?.next || '',
+      base: state.journal[date]?.updatedAt || 0,
+    };
   }
   async function saveNotes(end = false) {
     return execute(async () => {
@@ -3731,6 +3796,7 @@ function useCompanionFeatures(React, input) {
         text('今天完成了什么（可跳过）', 'What did you finish? (optional)'),
         h('textarea', {
           value: entry.done,
+          readOnly: busy,
           'aria-label': text('今天完成了什么（可跳过）', 'What did you finish? (optional)'),
           maxLength: 500,
           onChange: (e) => {
@@ -3745,6 +3811,7 @@ function useCompanionFeatures(React, input) {
         text('明天第一件事（可跳过）', 'One next step for tomorrow (optional)'),
         h('textarea', {
           value: entry.next,
+          readOnly: busy,
           'aria-label': text('明天第一件事（可跳过）', 'One next step for tomorrow (optional)'),
           maxLength: 500,
           onChange: (e) => {
@@ -4042,24 +4109,25 @@ function useCompanionFeatures(React, input) {
               const f = e.target.files[0];
               e.target.value = '';
               void execute(async () => {
-                setPhoto(await loadCompanionImage(f));
-                setCrop({ zoom: 1, x: 50, y: 50 });
+                const image = await loadCompanionImage(f);
+                crop.current = { zoom: 1, x: 50, y: 50 };
+                setPhoto(image);
                 latest.current.enableCharacter?.();
               });
             },
           }),
         ),
         photo &&
-          photoPreview &&
-          h('img', {
+          h('canvas', {
+            ref: previewCrop,
             className: 'hub-preview',
-            src: photoPreview || p.image,
-            alt: text('形象裁切预览', 'Character crop preview'),
+            role: 'img',
+            'aria-label': text('形象裁切预览', 'Character crop preview'),
           }),
         photo &&
           h(
             React.Fragment,
-            null,
+            { key: photo.src },
             ['zoom', 'x', 'y'].map((k) =>
               h(
                 'label',
@@ -4074,8 +4142,11 @@ function useCompanionFeatures(React, input) {
                   min: k === 'zoom' ? 1 : 0,
                   max: k === 'zoom' ? 3 : 100,
                   step: k === 'zoom' ? 0.05 : 1,
-                  value: crop[k],
-                  onChange: (e) => setCrop({ ...crop, [k]: Number(e.target.value) }),
+                  defaultValue: crop.current[k],
+                  onChange: (e) => {
+                    crop.current[k] = Number(e.target.value);
+                    previewCrop(cropCanvas.current);
+                  },
                 }),
               ),
             ),
@@ -4287,7 +4358,9 @@ function useCompanionFeatures(React, input) {
     !!(
       appearanceDraft &&
       appearanceBase.current &&
-      JSON.stringify(appearanceDraft) !== JSON.stringify(appearanceBase.current)
+      Object.keys(appearanceDraft).some(
+        (key) => appearanceDraft[key] !== appearanceBase.current[key],
+      )
     );
   const activeTimers = state.timers
     .filter((t) => ['running', 'paused'].includes(countdownView(t.clock, now).phase))
@@ -4307,6 +4380,7 @@ function useCompanionFeatures(React, input) {
     feedback,
     busy,
     activeTimer,
+    settingsCall,
     previewPreferences: appearanceDraft,
     dirty: dirty || appearanceDirty,
     discardDrafts,
@@ -4317,11 +4391,9 @@ function useCompanionFeatures(React, input) {
       setPhoto(null);
       changeAppearance({ customEnabled: false });
     },
-    previewImage:
-      photoPreview ||
-      ((appearanceDraft || state.preferences).customEnabled
-        ? (appearanceDraft || state.preferences).image
-        : null),
+    previewImage: (appearanceDraft || state.preferences).customEnabled
+      ? (appearanceDraft || state.preferences).image
+      : null,
     hasCustom: !!(state.preferences.image || photo),
     selectCustom: () => changeAppearance({ customEnabled: true }),
     cropping: !!photo,
@@ -4869,7 +4941,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
       );
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.commands'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         for (const [lang, dict] of Object.entries(messages))
           ctx.effect(() => ctx.locale.register('offwork-clock', lang, dict));
@@ -4934,7 +5006,6 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           const [classicSize, setClassicSize] = React.useState({ width: 340, height: 240 });
           const [viewport, setViewport] = React.useState(() => petViewport(window));
           const dragState = React.useRef(null);
-          const lastPosition = React.useRef(null);
           const generation = React.useRef(0);
           const focusReturn = React.useRef(null);
           const [smoking, setSmoking] = React.useState(defaultCountdown);
@@ -4967,9 +5038,13 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
               }
             };
             let store = makeStore();
+            let smokingRevision;
             const accept = (next, order) => {
               if (!alive || order < accepted) return;
               accepted = order;
+              // Hidden pages pause the visible clock; keep the background shift current.
+              if (smokingRevision === next.revision && !document.hidden) return;
+              smokingRevision = next.revision;
               setSmoking(next);
               setNow(Date.now());
               setSmokingReady(true);
@@ -5071,16 +5146,46 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           const petReactionToken = React.useRef(null);
           const waterRuntime = React.useRef(null);
           const waterOwner = React.useRef(null);
-          if (!waterOwner.current)
-            waterOwner.current =
-              window.crypto?.randomUUID?.() || String(Math.random()) + Date.now();
+          if (!waterOwner.current) waterOwner.current = localActionId();
           const waterInputs = React.useRef(null);
           waterInputs.current = { editing: editing || waterEditing };
 
           const settings = data?.settings;
           const workingDraft = draft || settings;
-          const state = settings ? safeCalculate(settings) : null;
-          const preview = workingDraft ? safeCalculate(workingDraft) : null;
+          const state = React.useMemo(
+            () => (settings ? safeCalculate(settings) : null),
+            [settings, now, locale.active],
+          );
+          const preview = React.useMemo(() => {
+            if (ui.screen !== 'schedule' || !workingDraft) return null;
+            return workingDraft === settings ? state : safeCalculate(workingDraft);
+          }, [ui.screen, workingDraft, settings, state, now, locale.active]);
+          const editingZone = ui.screen === 'schedule' ? workingDraft?.timezone : null;
+          const zoneOptions = React.useMemo(() => {
+            if (editingZone === null) return null;
+            const commonZones = [
+              'Asia/Shanghai',
+              'Asia/Hong_Kong',
+              'Asia/Taipei',
+              'Asia/Singapore',
+              'Asia/Tokyo',
+              'Asia/Seoul',
+              'Asia/Kolkata',
+              'Europe/London',
+              'Europe/Paris',
+              'America/New_York',
+              'America/Los_Angeles',
+              'Australia/Sydney',
+              'UTC',
+            ];
+            let allZones = [];
+            try {
+              allZones = Intl.supportedValuesOf('timeZone');
+            } catch {}
+            return [...new Set([editingZone, ...commonZones, ...allZones].filter(Boolean))].map(
+              (zone) => h('option', { key: zone, value: zone }, zone),
+            );
+          }, [editingZone]);
           const safeState = state && !state.error ? state : null;
           const features = useCompanionFeatures(React, {
             language: locale.active,
@@ -5114,7 +5219,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
               smokingRuntime.current?.run({ type: 'retry' });
             },
             restartSmoking: () => smokingAction({ type: 'restart' }),
-            drink: () => waterAction({ type: 'manual-drink', actionId: crypto.randomUUID() }),
+            drink: () => waterAction({ type: 'manual-drink', actionId: localActionId() }),
             react: () => petMotion.current?.play('greet'),
           });
           const displayPreferences =
@@ -5141,8 +5246,9 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             : appearanceOnly
               ? savedView.petModel
               : view.petModel;
+          const petPosition = dragPosition ?? dragState.current?.position ?? view.petPosition;
           const petGeometry = petLayout(
-            dragPosition ?? view.petPosition,
+            petPosition,
             viewport,
             appearanceOnly ? savedView.petSize : view.petSize,
             420,
@@ -5174,8 +5280,8 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             viewport.height,
             viewport.left,
             viewport.top,
-            (dragPosition ?? savedView.petPosition)?.x,
-            (dragPosition ?? savedView.petPosition)?.y,
+            petPosition?.x,
+            petPosition?.y,
           ].join(':');
           const previousPlacement =
             panelPlacement.current?.key === placementKey ? panelPlacement.current.panel : null;
@@ -5236,10 +5342,11 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           const money = (value) => (view.masked ? '••••' : formatMoney.format(value));
           const moneyText = safeState ? money(safeState.earned) : '—';
           const classicPosition = clampPosition(
-            view.position ?? {
-              x: viewport.left + viewport.width - classicSize.width - 24,
-              y: viewport.top + 96,
-            },
+            (!petMode && dragState.current?.position) ||
+              view.position || {
+                x: viewport.left + viewport.width - classicSize.width - 24,
+                y: viewport.top + 96,
+              },
             viewport,
             classicSize,
           );
@@ -5326,6 +5433,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
 
           React.useEffect(() => {
             let active = true;
+            let waterRevision;
             let running = 0;
             let failed = false;
             let store;
@@ -5379,9 +5487,12 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                 );
                 if (!active) return;
                 failed = false;
-                setWater(result);
-                setWaterReady(true);
-                setWaterError(false);
+                if (waterRevision !== result.revision || !automatic) {
+                  waterRevision = result.revision;
+                  setWater(result);
+                  setWaterReady(true);
+                  setWaterError(false);
+                }
                 if (changed || action.type === 'reset') {
                   try {
                     channel?.postMessage('changed');
@@ -5677,26 +5788,11 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           React.useEffect(
             () => () => {
               generation.current++;
+              if (dragState.current?.frame != null) cancelAnimationFrame(dragState.current.frame);
               dragState.current = null;
             },
             [],
           );
-
-          async function request(action, patch) {
-            const response = await fetch(new URL('offwork-clock/settings', document.baseURI), {
-              method: action === 'get' ? 'GET' : 'POST',
-              credentials: 'same-origin',
-              cache: 'no-store',
-              headers: {
-                'X-Offwork-Client': '1',
-                ...(action === 'get' ? {} : { 'Content-Type': 'application/json' }),
-              },
-              ...(action === 'get' ? {} : { body: JSON.stringify({ action, settings: patch }) }),
-            });
-            const result = await response.json();
-            if (!response.ok || !result.ok) throw new Error(result.error || t('error'));
-            return result;
-          }
 
           async function reload(explicit = false) {
             if (requestBusy.current) return;
@@ -5704,7 +5800,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             setBusy(true);
             setError('');
             try {
-              const next = await request('get');
+              const next = await features.settingsCall('get');
               if (token !== generation.current) return;
               setData(next);
               if (!next.configured) {
@@ -5727,10 +5823,9 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             setError('');
             const token = ++generation.current;
             try {
-              const next = await request(
-                'set',
-                changedSettings(salaryBase.current ?? settings, draft),
-              );
+              const next = await features.settingsCall('set', {
+                settings: changedSettings(salaryBase.current ?? settings, draft),
+              });
               if (token === generation.current) {
                 setData(next);
                 dispatchUI({ type: 'navigate', screen: ui.back, discard: true });
@@ -5748,11 +5843,15 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
 
           function commitPosition(position) {
             const next = clamp(position);
+            // A quick round trip can end at the last React position before the final frame.
+            if (box.current) {
+              box.current.style.left = next.x + 'px';
+              box.current.style.top = next.y + 'px';
+            }
             setPreference(petMode ? { petPosition: next } : { position: next });
-            lastPosition.current = next;
           }
           function dragDown(e) {
-            if (e.button !== 0) return;
+            if (e.button !== 0 || dragState.current) return;
             petDragged.current = false;
             if (
               petMode
@@ -5766,6 +5865,9 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             if (petMode && ui.menu) dispatchUI({ type: 'dismiss-menu' });
             const rect = box.current.getBoundingClientRect();
             dragState.current = {
+              pointerId: e.pointerId,
+              frame: null,
+              size: { width: rect.width, height: rect.height },
               dx: e.clientX - rect.left,
               dy: e.clientY - rect.top,
               x0: e.clientX,
@@ -5779,30 +5881,45 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           }
           function dragMove(e) {
             const d = dragState.current;
-            if (!d) return;
+            if (!d || e.pointerId !== d.pointerId) return;
             if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 6) return;
             d.moved = true;
             petDragged.current = true;
-            const next = clamp({ x: e.clientX - d.dx, y: e.clientY - d.dy });
-            if (petMode) {
-              setDragPosition(next);
-              petMotion.current?.drag(e.clientX - d.x0);
-            }
-            lastPosition.current = next;
-            if (box.current) {
-              box.current.style.left = next.x + 'px';
-              box.current.style.top = next.y + 'px';
-              box.current.style.right = 'auto';
-            }
+            d.position = clampPosition(
+              { x: e.clientX - d.dx, y: e.clientY - d.dy },
+              viewport,
+              d.size,
+            );
+            d.direction = e.clientX < d.x0 ? -1 : 1;
+            if (d.frame !== null) return;
+            d.frame = requestAnimationFrame(() => {
+              d.frame = null;
+              if (!box.current || dragState.current !== d) return;
+              const { x, y } = d.position;
+              box.current.style.left = x + 'px';
+              box.current.style.top = y + 'px';
+              if (!petMode) return;
+              // Only detached surfaces need React to recompute placement during a drag.
+              if (petFloating || waterPrompt || waterNotice) setDragPosition(d.position);
+              if (d.direction !== d.previousDirection) {
+                petMotion.current?.drag(d.direction);
+                d.previousDirection = d.direction;
+              }
+            });
           }
           function dragEnd(e) {
             const d = dragState.current;
-            if (!d) return;
+            if (!d || e.pointerId !== d.pointerId) return;
+            if (d.frame !== null) cancelAnimationFrame(d.frame);
             dragState.current = null;
             if (petMode && d.moved) petMotion.current?.release(e.type !== 'pointerup');
             if (e.type === 'pointercancel' || e.type === 'lostpointercapture')
               petDragged.current = false;
-            if (d.moved && lastPosition.current) commitPosition(lastPosition.current);
+            if (d.moved) {
+              const position =
+                e.type === 'pointerup' ? { x: e.clientX - d.dx, y: e.clientY - d.dy } : d.position;
+              commitPosition(position);
+            }
             setDragPosition(null);
             try {
               if (d.capture?.hasPointerCapture?.(e.pointerId))
@@ -5897,6 +6014,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           }
           function navigateScreen(screen, event) {
             if (screen === 'water-countdown') screen = 'home';
+            if (screen === 'income' && data && !data.configured) screen = 'schedule';
             if (
               screen !== null &&
               !LOCAL_SCREENS.includes(screen) &&
@@ -6196,7 +6314,13 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
           React.useLayoutEffect(() => {
             if (!appearanceOnly || ui.pending) return;
             setPreviewState({ phase: 'idle', action: null });
-            if (!view.companion || petModel(view.petModel).renderer !== 'video') return;
+            if (
+              !view.companion ||
+              features.cropping ||
+              features.previewImage ||
+              petModel(view.petModel).renderer !== 'video'
+            )
+              return;
             const artwork = previewBox.current?.querySelector('.owc-pet-art');
             if (!artwork) return;
             const base = createPetMotion(artwork, window, { enabled: false, ambient: false });
@@ -6218,7 +6342,14 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
               controller.destroy();
               previewMotion.current = null;
             };
-          }, [appearanceOnly, view.companion, view.petModel, !!ui.pending]);
+          }, [
+            appearanceOnly,
+            view.companion,
+            view.petModel,
+            features.cropping,
+            !!features.previewImage,
+            !!ui.pending,
+          ]);
           React.useLayoutEffect(() => {
             previewMotion.current?.configure({
               enabled:
@@ -6235,6 +6366,8 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             appearanceOnly,
             view.companion,
             view.petModel,
+            features.cropping,
+            !!features.previewImage,
             view.companionMotion,
             waterVisible,
             previewReduced,
@@ -6553,7 +6686,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             if (!manualAttempt.current)
               manualAttempt.current = {
                 type: 'manual-drink',
-                actionId: window.crypto?.randomUUID?.() || String(Math.random()) + Date.now(),
+                actionId: localActionId(),
                 ...(waterState.phase === 'due' ? { eventId: waterState.eventId } : {}),
               };
             void waterAction(manualAttempt.current);
@@ -7589,7 +7722,8 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             );
 
           const panelBody = (section = 'all') => {
-            if (!safeState)
+            if (!safeState || !data?.configured || error) {
+              const setup = data && !data.configured && !error;
               return h(
                 'div',
                 { className: 'owc-main' },
@@ -7597,7 +7731,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                   'div',
                   { className: 'owc-status' },
                   h('span', { className: 'owc-dot' }),
-                  t('loading'),
+                  t(setup ? 'petNeedsSetup' : error || state?.error ? 'petLoadFailed' : 'loading'),
                 ),
                 h(
                   'div',
@@ -7607,14 +7741,15 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                     {
                       type: 'button',
                       className: 'owc-text',
-                      onClick: () => reload(true),
+                      onClick: setup ? openEditor : () => reload(true),
                       disabled: hostBusy,
                     },
-                    iconSvg('refresh', 12),
-                    t('retry'),
+                    iconSvg(setup ? 'sliders' : 'refresh', 12),
+                    t(setup ? 'classicConfigure' : 'retry'),
                   ),
                 ),
               );
+            }
             const clockSeconds = ['done', 'rest'].includes(safeState.status) ? null : seconds;
             const clockTitle =
               safeState.status === 'before'
@@ -7739,7 +7874,8 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                   'select',
                   {
                     'aria-label': t('petCharacter'),
-                    value: features.previewImage ? 'custom-image' : view.petModel,
+                    value:
+                      features.cropping || features.previewImage ? 'custom-image' : view.petModel,
                     disabled: !view.companion,
                     onChange: (event) =>
                       event.target.value === 'custom-image'
@@ -7912,7 +8048,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                       )
                     : h('p', null, t('petClassicPreview')),
                 ),
-                !features.previewImage && previewActions(),
+                !features.cropping && !features.previewImage && previewActions(),
                 appearanceFields(),
                 features.render('appearance'),
                 h(
@@ -7938,28 +8074,6 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
               ? h('div', { className: 'owc-private', 'aria-label': t('masked') }, '••••')
               : numberInput(salaryKey);
             const breakOn = workingDraft.breakStart !== workingDraft.breakEnd;
-            const commonZones = [
-              'Asia/Shanghai',
-              'Asia/Hong_Kong',
-              'Asia/Taipei',
-              'Asia/Singapore',
-              'Asia/Tokyo',
-              'Asia/Seoul',
-              'Asia/Kolkata',
-              'Europe/London',
-              'Europe/Paris',
-              'America/New_York',
-              'America/Los_Angeles',
-              'Australia/Sydney',
-              'UTC',
-            ];
-            let allZones = [];
-            try {
-              allZones = Intl.supportedValuesOf('timeZone');
-            } catch {}
-            const zones = [
-              ...new Set([workingDraft.timezone, ...commonZones, ...allZones].filter(Boolean)),
-            ];
             const timezoneField = () =>
               label(
                 t('timezone'),
@@ -7971,7 +8085,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                     disabled: busy,
                     onChange: (e) => update('timezone', e.target.value),
                   },
-                  zones.map((zone) => h('option', { key: zone, value: zone }, zone)),
+                  zoneOptions,
                 ),
               );
             return h(
@@ -8448,7 +8562,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
             reminders: 'companionRemindersTitle',
           };
           const pageTitle = (screen) =>
-            screen === 'income' && safeState
+            screen === 'income' && data?.configured && safeState && !error
               ? safeState.status === 'before'
                 ? t('petCountdownBefore')
                 : safeState.status === 'done'
@@ -8877,7 +8991,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
               {
                 ref: box,
                 className: 'owc-v2 owc-pet-shell',
-                'data-version': '1.2.5',
+                'data-version': '1.2.6',
                 'data-pet-model': stageModel,
                 'data-status':
                   error || state?.error
@@ -8958,10 +9072,10 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                     {
                       type: 'button',
                       onClick: (event) =>
-                        navigateScreen(data?.configured ? 'income' : 'schedule', event),
+                        !data && error ? reload(true) : navigateScreen('income', event),
                       className: 'owc-pet-clock',
-                      'aria-label': t('petCountdownCard'),
-                      title: error || state?.error ? t('petRetryHint') : undefined,
+                      'aria-label': t(!data && error ? 'retry' : 'petCountdownCard'),
+                      title: !data && error ? t('retry') : undefined,
                     },
                     iconSvg('alarm', 12),
                     h(
@@ -9132,7 +9246,7 @@ PET_CLIPS.models = petClipUrls(PET_CLIPS.models, document.baseURI);
                 (collapsed && waterQuickOpen ? ' owc-quick' : '') +
                 (editing || waterEditing ? ' owc-editing' : ''),
               'aria-label': t('title'),
-              'data-version': '1.2.5',
+              'data-version': '1.2.6',
               'data-status': classicClock.phase,
               style: cardStyle,
               onPointerDown: dragDown,

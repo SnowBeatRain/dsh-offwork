@@ -44,7 +44,7 @@ export function createSettingsAccess(directory) {
 // A custom header is required even for GET; cross-origin browsers cannot send it
 // without a successful preflight. Same-site subdomains are not trusted.
 export function createSettingsHandler(operate, access, authorize = () => 401) {
-  return async (req, res) => {
+  return async (req, res, peer) => {
     const send = (status, body) => {
       if (res.destroyed || res.writableEnded) return;
       res.writeHead(status, {
@@ -71,7 +71,7 @@ export function createSettingsHandler(operate, access, authorize = () => 401) {
       !originOK
     )
       return send(403, { ok: false, error: 'Same-origin client required' });
-    const rejection = authorize(req);
+    const rejection = authorize(req, peer);
     if (rejection) return send(rejection, { ok: false, error: 'Authenticated owner required' });
     try {
       if (req.method === 'GET') {
@@ -112,15 +112,25 @@ export function createSettingsHandler(operate, access, authorize = () => 401) {
 }
 export function registerSettingsRoute(ctx, operate, access) {
   ctx.inject?.(['webServer', 'connection'], (webCtx) => {
-    const authorize = (request) => {
-      if (typeof webCtx.connection?.admit !== 'function') return 503;
-      const admission = webCtx.connection.admit(request);
-      if ('rejection' in admission) return admission.rejection;
-      return admission.peer.principal.kind === 'owner' ? undefined : 403;
+    const authorize = (request, peer) => {
+      // Harness 0.3 passes the admitted Peer. Only 0.2 needs manual admission.
+      if (peer === undefined) {
+        try {
+          const admission = webCtx.connection.admit(request);
+          if ('rejection' in admission)
+            return [401, 403].includes(admission.rejection) ? admission.rejection : 503;
+          peer = admission.peer;
+        } catch {
+          return 503;
+        }
+      }
+      if (!peer?.principal || !peer.signal) return 503;
+      if (peer.signal.aborted) return 401;
+      return peer.principal.kind === 'owner' ? undefined : 403;
     };
     const handler = createSettingsHandler(operate, access, authorize);
     webCtx.effect(() =>
-      webCtx.webServer.register({ kind: 'exact', path: SETTINGS_ROUTE, handler }),
+      webCtx.webServer.register({ kind: 'exact', path: SETTINGS_ROUTE, auth: 'required', handler }),
     );
   });
 }

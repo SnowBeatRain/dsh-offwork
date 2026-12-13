@@ -358,11 +358,18 @@ export function companionDaySummary(state, date, timezone) {
     const p = Object.fromEntries(formatter.formatToParts(at).map((p) => [p.type, p.value]));
     return `${p.year}-${p.month}-${p.day}`;
   };
-  const events = state.history.filter((e) => localDate(e.at) === date);
-  return {
-    water: events.filter((e) => e.type === 'water').length,
-    timers: events.filter((e) => e.type === 'timer').length,
-  };
+  // Include both adjacent UTC days; Intl still decides the exact local day across DST.
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  const earliest = midnight - 86400000;
+  const latest = midnight + 2 * 86400000;
+  const summary = { water: 0, timers: 0 };
+  for (const event of state.history) {
+    if (event.at < earliest || event.at >= latest || event.type === 'wrap') continue;
+    if (localDate(event.at) !== date) continue;
+    if (event.type === 'water') summary.water++;
+    if (event.type === 'timer') summary.timers++;
+  }
+  return summary;
 }
 
 export function validateBrowserBackup(value) {

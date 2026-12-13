@@ -1,6 +1,6 @@
 # 下班计时器 · Offwork Clock
 
-> **1.2.5（已发布）**：轻量的工作日陪伴插件。看下班、记喝水、用计时，顺手写下明天第一件事。 [更新记录](https://github.com/SnowBeatRain/dsh-offwork/blob/main/CHANGELOG.md) · [发布说明](https://github.com/SnowBeatRain/dsh-offwork/blob/main/docs/RELEASE-1.2.5.md)
+> **1.2.6**：支持 Harness 0.3.0-rc.1，优化拖动、图片裁剪和计薪刷新，修复跨日草稿丢失。 [更新记录](https://github.com/SnowBeatRain/dsh-offwork/blob/main/CHANGELOG.md) · [发布说明](https://github.com/SnowBeatRain/dsh-offwork/blob/main/docs/RELEASE-1.2.6.md)
 
 在 DeepSeek Harness 页面内显示一个可拖动的陪伴角色或紧凑小卡片。点击脚下的时间即可打开对应功能；角色关闭后，纯卡片模式仍可使用全部核心功能。
 
@@ -18,7 +18,8 @@
 
 ## 环境
 
-- DeepSeek Harness：`>=0.2.1-rc.5 <0.3.0-0`。已在 **0.2.1-rc.5** 和 **0.2.2-rc.1** 验证。
+- DeepSeek Harness：`>=0.2.1-rc.5 <0.3.0-0 || 0.3.0-rc.1`。已在 **0.2.2-rc.5** 和 **0.3.0-rc.1** 的 Web 环境验证首次设置、保存、刷新和面板切换。
+- 使用 npm 版 Harness 时，`0.2.2-rc.5` 要求 Node.js `>=24.9.0`，`0.3.0-rc.1` 要求 `^24.22.3 || >=26.13.1`。两个版本均可使用 Node.js 24.22.3。
 - 使用 Harness Web 界面；安装或升级后刷新所有标签页。
 
 ## 安装
@@ -76,7 +77,7 @@ npm run build
 
 ## 数据与隐私
 
-- 作息和薪资保存在 Harness Host：`$DSH_HOME/storages/dsh-offwork/settings.json`，权限 `0600`；旧 `data.json` 首次迁移后保留。
+- 作息和薪资保存在 Harness Host：`$DSH_HOME/storages/dsh-offwork/settings.json`，POSIX 权限为 `0600`，Windows 访问权限由文件系统 ACL 决定；旧 `data.json` 首次迁移后保留。
 - 喝水、计时、收尾笔记和外观保存在当前浏览器；不上传服务器。
 - 界面读写不进入会话记录。插件不注册斜杠命令。
 - 代理工具 `offwork_clock` 默认关闭，开启后调用结果可能进入会话记录。

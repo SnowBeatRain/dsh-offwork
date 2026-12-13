@@ -1,34 +1,52 @@
-// Pure calculation. Weekdays belong to the shift's START date, not the clock date.
-// Keep helpers inside calculate: the client build embeds this exact function.
+// Only explicit zones and their civil-time conversions are reusable. The system
+// zone can change between ticks, and settings (including pay) must stay local.
+const clockZones = new Map();
+
+// Weekdays belong to the shift's START date, not the clock date.
 export function calculate(settings, timestamp = Date.now()) {
   const now = Number(timestamp);
   if (!Number.isFinite(now)) throw new RangeError('Invalid timestamp');
   const DAY = 86400000;
-  const formatter = new Intl.DateTimeFormat('en-CA', {
-    timeZone: settings.timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hourCycle: 'h23',
-  });
+  const timeZone = settings.timezone;
+  let zone = clockZones.get(timeZone);
+  if (!zone) {
+    const formatter = new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    });
+    zone = { formatter, instants: new Map() };
+    if (typeof timeZone === 'string') {
+      if (clockZones.size >= 4) clockZones.delete(clockZones.keys().next().value);
+      clockZones.set(timeZone, zone);
+    }
+  }
+  const { formatter, instants } = zone;
   const civil = (time) => {
-    const p = Object.fromEntries(formatter.formatToParts(time).map((p) => [p.type, p.value]));
+    const p = {};
+    for (const part of formatter.formatToParts(time)) p[part.type] = part.value;
     return Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
   };
   // Convert a timezone-local civil time to an absolute instant. At DST overlaps use
   // the earlier occurrence; at gaps move forward by the gap (Temporal-compatible).
   const instant = (local) => {
+    const cached = instants.get(local);
+    if (cached !== undefined) return cached;
     const offsets = [
       ...new Set([-DAY, 0, DAY].map((delta) => civil(local + delta) - (local + delta))),
     ];
     const candidates = offsets.map((offset) => local - offset);
     const exact = candidates.filter((time) => civil(time) === local);
-    if (exact.length) return Math.min(...exact);
-    const after = candidates.filter((time) => civil(time) >= local);
-    return Math.min(...(after.length ? after : candidates));
+    const matches = exact.length ? exact : candidates.filter((time) => civil(time) >= local);
+    const result = Math.min(...(matches.length ? matches : candidates));
+    if (instants.size >= 32) instants.delete(instants.keys().next().value);
+    instants.set(local, result);
+    return result;
   };
   const minute = (text) => {
     if (typeof text !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text)) {

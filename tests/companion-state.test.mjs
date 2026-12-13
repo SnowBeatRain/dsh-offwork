@@ -234,6 +234,30 @@ test('actual event history is bounded, idempotent and counted in chosen timezone
   assert.equal(companionDaySummary(s, '2026-11-12', 'Asia/Shanghai').water, 0);
 });
 
+test('wrap-up counts unsorted history across local midnight, DST and the date line', () => {
+  for (const [zone, date, start, hours] of [
+    ['Pacific/Kiritimati', '2027-01-01', '2026-12-31T10:00:00Z', 24],
+    ['Etc/GMT+12', '2024-02-29', '2024-02-29T12:00:00Z', 24],
+    ['Asia/Kathmandu', '2026-11-12', '2026-11-11T18:15:00Z', 24],
+    ['America/New_York', '2026-03-08', '2026-03-08T05:00:00Z', 23],
+    ['America/New_York', '2026-11-01', '2026-11-01T04:00:00Z', 25],
+  ]) {
+    const first = Date.parse(start);
+    const end = first + hours * 3600000;
+    const state = defaultCompanionState();
+    state.history = [
+      { type: 'timer', at: end - 1 },
+      { type: 'water', at: first - 1 },
+      { type: 'timer', at: end },
+      { type: 'water', at: first - 7 * 86400000 },
+      { type: 'water', at: first },
+      { type: 'wrap', at: first },
+      { type: 'timer', at: end + 7 * 86400000 },
+    ];
+    assert.deepEqual(companionDaySummary(state, date, zone), { water: 1, timers: 1 }, zone);
+  }
+});
+
 test('backup preview ignores leases but detects user changes; recovery survives reopening', async () => {
   const b = validateBrowserBackup({
     format: 'dsh-offwork-browser',
