@@ -58,7 +58,9 @@ npm run check
 
 提交说明描述具体改动，常见前缀为 `fix:`、`feat:`、`docs:`、`style:` 和 `chore:`。推送前执行 `npm run check`，不要混入用户配置或本地压缩包。
 
-主分支推送和 PR 会触发 CI 检查。正式发布时按 README 更新版本并推送 `v*` 标签，由 GitHub Actions 发布；不要重新使用已经发布过的 npm 版本。
+主分支推送和 PR 会触发 CI 检查。正式发布时更新版本和 `docs/RELEASE-<版本号>.md`，推送与包版本一致的 `v*` 标签。GitHub Actions 在测试通过后发布 npm 包，成功后再创建 GitHub Release。缺少发布说明时使用 GitHub 自动生成的说明，已有 Release 不会被覆盖。
+
+若仅 GitHub Release 创建失败，请在 Actions 中只重跑失败的任务，不要重新发布已存在的 npm 版本。
 
 ## 插件目录收录
 
