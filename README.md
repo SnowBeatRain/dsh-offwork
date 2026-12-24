@@ -1,6 +1,6 @@
 # 下班计时器 · Offwork Clock
 
-> **1.2.6**：支持 Harness 0.3.0-rc.1，优化拖动、图片裁剪和计薪刷新，修复跨日草稿丢失。 [更新记录](https://github.com/SnowBeatRain/dsh-offwork/blob/main/CHANGELOG.md) · [发布说明](https://github.com/SnowBeatRain/dsh-offwork/blob/main/docs/RELEASE-1.2.6.md)
+> **1.2.7**：Harness 版本要求放宽为 `>=0.2.1-rc.5`，后续 Harness 版本无需等待插件更新即可安装。 [更新记录](https://github.com/SnowBeatRain/dsh-offwork/blob/main/CHANGELOG.md) · [发布说明](https://github.com/SnowBeatRain/dsh-offwork/blob/main/docs/RELEASE-1.2.7.md)
 
 在 DeepSeek Harness 页面内显示一个可拖动的陪伴角色或紧凑小卡片。点击脚下的时间即可打开对应功能；角色关闭后，纯卡片模式仍可使用全部核心功能。
 
@@ -18,8 +18,8 @@
 
 ## 环境
 
-- DeepSeek Harness：`>=0.2.1-rc.5 <0.3.0-0 || 0.3.0-rc.1`。已在 **0.2.2-rc.5** 和 **0.3.0-rc.1** 的 Web 环境验证首次设置、保存、刷新和面板切换。
-- 使用 npm 版 Harness 时，`0.2.2-rc.5` 要求 Node.js `>=24.9.0`，`0.3.0-rc.1` 要求 `^24.22.3 || >=26.13.1`。两个版本均可使用 Node.js 24.22.3。
+- DeepSeek Harness：`>=0.2.1-rc.5`，不设版本上限。已在 **0.2.2-rc.5** 和 **0.3.0-rc.1** 的 Web 环境验证首次设置、保存、刷新和面板切换；0.3.0-rc.5 与 0.3.0-rc.1 的相关宿主代码一致。更新的 Harness 若改动插件接口，设置功能会返回错误而不影响宿主运行，请到[问题反馈](https://github.com/SnowBeatRain/dsh-offwork/issues)报告。
+- 使用 npm 版 Harness 时，`0.2.2-rc.5` 要求 Node.js `>=24.9.0`，0.3.0 系列要求 `^24.22.3 || >=26.13.1`。两者均可使用 Node.js 24.22.3。
 - 使用 Harness Web 界面；安装或升级后刷新所有标签页。
 
 ## 安装
